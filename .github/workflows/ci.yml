@@ -21,45 +21,7 @@ jobs:
       - name: Vendor backend (pinned ref from VENDOR_REF)
         run: |
           chmod +x scripts/vendor.sh
-          REF=$(grep -v '^#' VENDOR_REF.py | grep -v '^[[:space:]]*
-
-      - name: Validate bundle (dev)
-        env:
-          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
-          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
-          # Stub variables so validate doesn't fail on missing required vars
-          BUNDLE_VAR_pbi_tenant_id: "00000000-0000-0000-0000-000000000000"
-          BUNDLE_VAR_pbi_client_id: "00000000-0000-0000-0000-000000000000"
-          BUNDLE_VAR_target_catalog: "ci_catalog"
-          BUNDLE_VAR_warehouse_id: "0000000000000000"
-        run: databricks bundle validate --target dev
-
-      - name: Validate bundle (prod)
-        env:
-          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
-          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
-          BUNDLE_VAR_pbi_tenant_id: "00000000-0000-0000-0000-000000000000"
-          BUNDLE_VAR_pbi_client_id: "00000000-0000-0000-0000-000000000000"
-          BUNDLE_VAR_target_catalog: "ci_catalog"
-          BUNDLE_VAR_warehouse_id: "0000000000000000"
-        run: databricks bundle validate --target prod
-
-  # Optional: run preflight dry-run on PRs targeting main
-  # Requires DATABRICKS_HOST + DATABRICKS_TOKEN with run access
-  # preflight:
-  #   name: Preflight dry-run
-  #   needs: validate
-  #   runs-on: ubuntu-latest
-  #   if: github.event_name == 'pull_request'
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - name: Install CLI
-  #       run: curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sh
-  #     - name: Deploy dev
-  #       run: databricks bundle deploy --target dev
-  #     - name: Run preflight notebook
-  #       run: databricks bundle run pbi_mv_init --target dev
- | head -1 | tr -d '[:space:]')
+          REF=$(grep -v '^#' VENDOR_REF.py | grep -v '^[[:space:]]*$' | head -1 | tr -d '[:space:]')
           echo "Vendoring ref: $REF"
           ./scripts/vendor.sh --ref "$REF"
 
@@ -84,8 +46,8 @@ jobs:
           BUNDLE_VAR_warehouse_id: "0000000000000000"
         run: databricks bundle validate --target prod
 
-  # Optional: run preflight dry-run on PRs targeting main
-  # Requires DATABRICKS_HOST + DATABRICKS_TOKEN with run access
+  # Optional: promote to full preflight dry-run on PRs
+  # Requires DATABRICKS_HOST + DATABRICKS_TOKEN with deploy + run access.
   # preflight:
   #   name: Preflight dry-run
   #   needs: validate
@@ -95,7 +57,11 @@ jobs:
   #     - uses: actions/checkout@v4
   #     - name: Install CLI
   #       run: curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sh
+  #     - name: Vendor
+  #       run: chmod +x scripts/vendor.sh && ./scripts/vendor.sh
   #     - name: Deploy dev
   #       run: databricks bundle deploy --target dev
-  #     - name: Run preflight notebook
-  #       run: databricks bundle run pbi_mv_init --target dev
+  #     - name: Run init + preflight
+  #       run: |
+  #         databricks bundle run pbi_mv_init --target dev
+  #         databricks bundle run pbi_mv_cdc  --target dev

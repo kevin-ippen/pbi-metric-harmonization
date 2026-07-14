@@ -65,20 +65,18 @@ fresh clones or to pick up upstream changes.
 
 ### 3. Configure variables
 
-Copy `conf/dev.yml` and fill in your values (catalog, warehouse, tenant/client IDs):
-
-```bash
-cp conf/dev.yml conf/dev.local.yml  # gitignored; fill in real values
-```
-
-Alternatively, set variables inline:
+Set the four required variables. The safest approach for sensitive IDs is
+environment variables (never committed):
 
 ```bash
 export BUNDLE_VAR_target_catalog=my_catalog
 export BUNDLE_VAR_warehouse_id=abc123def456
-export BUNDLE_VAR_pbi_tenant_id=<azure-tenant-guid>
-export BUNDLE_VAR_pbi_client_id=<azure-app-client-id>
+export BUNDLE_VAR_pbi_tenant_id=<azure-tenant-guid>      # keep out of git
+export BUNDLE_VAR_pbi_client_id=<azure-app-client-id>    # keep out of git
 ```
+
+Non-sensitive values (`target_catalog`, `warehouse_id`) can also be set directly
+in `conf/dev.yml` — that file is a template committed to the repo.
 
 ### 4. Deploy
 
@@ -120,7 +118,7 @@ Measures with low confidence are flagged but not deployed. To hand-correct them:
 2. Fill in the `sql:` field for each flagged measure
 3. Upload the file to a UC Volume:
    ```bash
-   databricks fs cp overrides.yml dbfs:/Volumes/my_catalog/my_schema/my_vol/overrides.yml
+   databricks fs cp overrides.yml /Volumes/my_catalog/my_schema/my_vol/overrides.yml
    ```
 4. Set `overrides_volume_path` in `databricks.yml` variables
 
@@ -150,22 +148,26 @@ See `overrides.example.yml` for the full schema.
 
 ```
 pbi-metric-harmonization/
-├── databricks.yml                    # bundle root
+├── databricks.yml                    # bundle root + variable definitions
+├── VENDOR_REF.py                     # pinned upstream backend ref
 ├── resources/
 │   ├── init_job.yml                  # one-time state table setup
-│   └── cdc_job.yml                   # scheduled CDC pipeline
+│   └── cdc_job.yml                   # scheduled CDC pipeline (4h, paused)
 ├── conf/
 │   ├── dev.yml                       # dev variable templates
 │   └── prod.yml                      # prod variable templates
+├── scripts/
+│   └── vendor.sh                     # pull backend from upstream repo
 ├── src/
-│   ├── backend/                      # vendored translation engine
+│   ├── backend/                      # vendored translation engine (gitignored)
 │   └── notebooks/
 │       ├── 00_preflight.py           # dry-run scan + confidence report
 │       ├── 01_init.py                # create state tables (idempotent)
-│       ├── 02_cdc_runner.py          # main CDC loop
-│       └── 03_explore.py             # governance query panel
+│       ├── 02_cdc_runner.py          # main CDC loop (parallel, incremental)
+│       ├── 03_explore.py             # governance query panel (6 views)
+│       └── 04_repair.py              # single-dataset force-reprocess
 ├── overrides.example.yml             # override schema reference
-└── .github/workflows/ci.yml         # bundle validate on PR
+└── .github/workflows/ci.yml         # bundle validate + vendor on push/PR
 ```
 
 ---
