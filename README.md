@@ -50,12 +50,18 @@ cd pbi-metric-harmonization
 
 This bundle depends on the translation backend from
 [suryasai87/pbi-metrics-migration-tool](https://github.com/suryasai87/pbi-metrics-migration-tool).
-Copy the `backend/` directory into `src/backend/`:
+Run the included vendor script to pull it in:
 
 ```bash
-git clone --depth=1 https://github.com/suryasai87/pbi-metrics-migration-tool.git /tmp/pbi_mt
-cp -r /tmp/pbi_mt/backend src/backend
+chmod +x scripts/vendor.sh
+./scripts/vendor.sh                  # latest main
+./scripts/vendor.sh --ref v2.1.0     # pin to a tag
+./scripts/vendor.sh --clean          # wipe and re-vendor
 ```
+
+This populates `src/backend/` and writes a `.vendor-info` file recording the
+exact upstream commit. `src/backend/` is gitignored — re-run the script after
+fresh clones or to pick up upstream changes.
 
 ### 3. Configure variables
 

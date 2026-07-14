@@ -1,3 +1,6 @@
+# Vendored backend (populated by scripts/vendor.sh — not committed)
+src/backend/
+
 # Databricks bundle state
 .databricks/
 
