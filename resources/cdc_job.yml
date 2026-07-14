@@ -54,6 +54,7 @@ resources:
               dry_run:              "${var.dry_run}"
               overrides_volume_path: "${var.overrides_volume_path}"
               force_refresh:        "false"
+              max_workers:          "4"
 
       tags:
         project: pbi-metric-harmonization

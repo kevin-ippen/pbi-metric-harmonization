@@ -3,7 +3,7 @@
 # MAGIC %md
 # MAGIC # Governance Explorer
 # MAGIC
-# MAGIC Read-only. Five curated views of the CDC state for data governance and
+# MAGIC Read-only. Six curated views of the CDC state for data governance and
 # MAGIC data engineering audiences. Run any cell independently.
 # MAGIC
 # MAGIC **Sections:**
@@ -12,6 +12,7 @@
 # MAGIC 3. Quality overview — confidence distribution, below-threshold datasets
 # MAGIC 4. Deployed metric views — lineage from PBI dataset → UC view
 # MAGIC 5. Failed runs — error analysis for remediation
+# MAGIC 6. Confidence trend — translation quality over time per dataset
 
 # COMMAND ----------
 # DBTITLE 1,Parameters
@@ -90,7 +91,7 @@ display(spark.sql(f"""
 # COMMAND ----------
 # MAGIC %md
 # MAGIC ## 3. Translation Quality Overview
-# MAGIC Confidence distribution and datasets that haven’t cleared the quality gate.
+# MAGIC Confidence distribution and datasets that haven't cleared the quality gate.
 
 # COMMAND ----------
 # DBTITLE 1,Confidence distribution across all datasets
@@ -164,4 +165,25 @@ display(spark.sql(f"""
     WHERE action IN ('failed', 'partial')
       AND run_started_at >= CURRENT_TIMESTAMP() - INTERVAL {lookback_days} DAYS
     ORDER BY run_started_at DESC
+"""))
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## 6. Confidence Trend — Translation Quality Over Time
+
+# COMMAND ----------
+# DBTITLE 1,Confidence trend by dataset
+display(spark.sql(f"""
+    SELECT
+        dataset_name,
+        DATE_FORMAT(run_started_at, 'yyyy-MM-dd') AS run_date,
+        ROUND(AVG(confidence_avg), 3)             AS avg_confidence,
+        SUM(measures_translated)                  AS translated,
+        SUM(measures_total)                       AS total,
+        COUNT(*)                                  AS run_count
+    FROM {run_log_table}
+    WHERE action NOT IN ('skipped')
+      AND run_started_at >= CURRENT_TIMESTAMP() - INTERVAL {lookback_days} DAYS
+    GROUP BY dataset_name, DATE_FORMAT(run_started_at, 'yyyy-MM-dd')
+    ORDER BY dataset_name, run_date
 """))

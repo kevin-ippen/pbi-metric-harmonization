@@ -53,6 +53,7 @@ print(f"Schema ready: {target_catalog}.{target_schema}")
 # MAGIC )
 # MAGIC USING DELTA
 # MAGIC CLUSTER BY (workspace_id, dataset_id)
+# MAGIC TBLPROPERTIES ('delta.deletedFileRetentionDuration' = '30 days', 'delta.logRetentionDuration' = '30 days')
 # MAGIC COMMENT 'CDC state tracking table for PBI metric harmonization. One row per dataset.'
 
 # COMMAND ----------
@@ -74,6 +75,7 @@ print(f"Schema ready: {target_catalog}.{target_schema}")
 # MAGIC )
 # MAGIC USING DELTA
 # MAGIC CLUSTER BY (run_started_at, dataset_id)
+# MAGIC TBLPROPERTIES ('delta.deletedFileRetentionDuration' = '30 days', 'delta.logRetentionDuration' = '30 days')
 # MAGIC COMMENT 'Append-only audit log for PBI metric harmonization pipeline runs.'
 
 # COMMAND ----------

@@ -14,6 +14,7 @@
 # MAGIC Set `dry_run=true` on first use to preview translations without deploying.
 
 # COMMAND ----------
+
 # DBTITLE 1,Parameters
 def _get(key, default=""):
     try:
@@ -34,6 +35,7 @@ min_confidence        = float(_get("min_confidence",  "0.70"))
 dry_run               = _get("dry_run",               "false").lower() == "true"
 force_refresh         = _get("force_refresh",         "false").lower() == "true"
 overrides_volume_path = _get("overrides_volume_path", "")
+max_workers           = int(_get("max_workers",        "4"))   # parallel dataset threads
 
 state_table   = f"{target_catalog}.{target_schema}.cdc_state"
 run_log_table = f"{target_catalog}.{target_schema}.run_log"
@@ -42,9 +44,11 @@ print(f"Target     : {target_catalog}.{target_schema}")
 print(f"Warehouse  : {warehouse_id}")
 print(f"Dry run    : {dry_run}")
 print(f"Min confidence : {min_confidence}")
+print(f"Max workers    : {max_workers}")
 print(f"Force refresh  : {force_refresh}")
 
 # COMMAND ----------
+
 # DBTITLE 1,Install dependencies + resolve repo path
 import subprocess, sys, os
 
@@ -73,10 +77,12 @@ print(f"Bundle root : {_bundle_root}")
 print(f"Backend     : {_backend_path}")
 
 # COMMAND ----------
+
 # DBTITLE 1,Imports
-import logging, uuid
+import logging, uuid, threading
 from datetime import datetime, timezone
 from typing import Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from src.backend.pbi_client import PowerBIClient
 from src.backend.pipeline import MigrationPipeline, MigrationConfig
@@ -92,7 +98,8 @@ logger = logging.getLogger("pbi_cdc")
 print("Imports OK.")
 
 # COMMAND ----------
-# DBTITLE 1,CDCPowerBIClient — adds modifiedTime + workspace discovery
+
+# DBTITLE 1,CDCPowerBIClient — modifiedTime + workspace discovery
 class CDCPowerBIClient(PowerBIClient):
     """Extends PowerBIClient to expose modifiedTime for CDC diffing and
     optionally auto-discover workspaces when no explicit list is provided."""
@@ -112,14 +119,15 @@ class CDCPowerBIClient(PowerBIClient):
             for ds in data.get("value", [])
         ]
 
-    def discover_workspace_ids(self) -> list[str]:
-        """Return all workspace GUIDs the service principal can access."""
+    def discover_workspaces(self) -> list[dict]:
+        """Return [{id, name}] for all workspaces the SP can access."""
         workspaces = self.list_workspaces()
-        ids = [ws.id for ws in workspaces]
-        logger.info(f"Discovered {len(ids)} workspace(s)")
-        return ids
+        result = [{"id": ws.id, "name": getattr(ws, "name", "")} for ws in workspaces]
+        logger.info(f"Discovered {len(result)} workspace(s)")
+        return result
 
 # COMMAND ----------
+
 # DBTITLE 1,CDC diff helpers
 def _to_utc(ts) -> Optional[datetime]:
     if ts is None:
@@ -152,6 +160,7 @@ def needs_processing(ds: dict, state: dict, force: bool) -> bool:
     return pbi_ts > last_proc
 
 # COMMAND ----------
+
 # DBTITLE 1,Load overrides (optional)
 _overrides = Overrides()  # empty default
 if overrides_volume_path:
@@ -166,6 +175,7 @@ if overrides_volume_path:
         logger.warning(f"Could not load overrides from {overrides_volume_path}: {e}")
 
 # COMMAND ----------
+
 # DBTITLE 1,Run pipeline for one dataset
 def run_dataset(client, dbx_client, ds: dict, config: MigrationConfig, run_id: str) -> dict:
     """Translate + optionally deploy one PBI dataset. Returns a state-update dict."""
@@ -205,8 +215,8 @@ def run_dataset(client, dbx_client, ds: dict, config: MigrationConfig, run_id: s
                     translation_report=None, updated_at=now)
 
 # COMMAND ----------
-# DBTITLE 1,State MERGE (incremental — called after each dataset)
-import json
+
+# DBTITLE 1,State MERGE (thread-safe — unique temp view per thread)
 _STATE_SCHEMA = StructType([
     StructField("dataset_id",          StringType()),  StructField("workspace_id",        StringType()),
     StructField("dataset_name",        StringType()),  StructField("workspace_name",      StringType()),
@@ -217,9 +227,11 @@ _STATE_SCHEMA = StructType([
     StructField("updated_at",          StringType()),
 ])
 
-def _merge_one(spark, state_table: str, u: dict):
-    """MERGE a single dataset result into cdc_state immediately after processing."""
-    row = [(u["dataset_id"], u["workspace_id"], u.get("dataset_name"), "",
+def _merge_one(spark, state_table: str, u: dict, ws_name_map: dict):
+    """MERGE a single dataset result into cdc_state. Thread-safe via unique view names."""
+    view = f"_cdc_merge_{threading.get_ident()}"  # unique per thread
+    row = [(u["dataset_id"], u["workspace_id"],
+            u.get("dataset_name"), ws_name_map.get(u.get("workspace_id", ""), ""),
             u.get("pbi_modified_time"), u["last_processed_time"], u["last_run_status"],
             u.get("metric_view_fqns", []), float(u.get("confidence_avg", 0.0)),
             int(u.get("measures_total", 0)), int(u.get("measures_translated", 0)),
@@ -228,35 +240,45 @@ def _merge_one(spark, state_table: str, u: dict):
                .withColumn("pbi_modified_time",   F.to_timestamp("pbi_modified_time"))
                .withColumn("last_processed_time", F.to_timestamp("last_processed_time"))
                .withColumn("updated_at",          F.to_timestamp("updated_at")))
-    df.createOrReplaceTempView("_cdc_one")
+    df.createOrReplaceTempView(view)
     spark.sql(f"""
-        MERGE INTO {state_table} AS t USING _cdc_one AS s
+        MERGE INTO {state_table} AS t USING {view} AS s
         ON t.dataset_id = s.dataset_id AND t.workspace_id = s.workspace_id
         WHEN MATCHED THEN UPDATE SET *
         WHEN NOT MATCHED THEN INSERT *
     """)
+    spark.catalog.dropTempView(view)
 
 # COMMAND ----------
-# DBTITLE 1,UC lineage tagging
-def _tag_metric_view(spark, fqn: str, dataset_id: str, workspace_id: str,
-                     run_id: str, confidence: float):
-    """Apply UC governed tags to a deployed metric view for DG lineage tracking."""
+
+# DBTITLE 1,UC lineage tagging + COMMENT ON VIEW
+def _tag_and_comment_view(spark, fqn, dataset_name, dataset_id,
+                           workspace_id, workspace_name, run_id, confidence):
+    """Tags queryable via system.information_schema; comment visible in UC + Genie."""
     try:
         spark.sql(f"""
             ALTER VIEW {fqn} SET TAGS (
-                'source_system'       = 'power_bi',
-                'source_dataset_id'   = '{dataset_id}',
-                'source_workspace_id' = '{workspace_id}',
-                'pbi_migration_run'   = '{run_id}',
-                'translation_confidence' = '{confidence:.2f}',
-                'auto_generated'      = 'true'
+                'source_system'='power_bi','source_dataset_id'='{dataset_id}',
+                'source_workspace_id'='{workspace_id}','pbi_migration_run'='{run_id}',
+                'translation_confidence'='{confidence:.2f}','auto_generated'='true'
             )
         """)
-        logger.info(f"  Tagged {fqn}")
     except Exception as e:
-        logger.warning(f"  Could not tag {fqn}: {e}")
+        logger.warning(f"  Tags failed {fqn}: {e}")
+    try:
+        ws_label = f"{workspace_name} ({workspace_id})" if workspace_name else workspace_id
+        safe = (
+            f"Translated from PBI dataset '{dataset_name}' [{dataset_id}] "
+            f"workspace {ws_label}. Run {run_id[:8]}, confidence {confidence:.0%}. "
+            f"Managed by pbi-metric-harmonization."
+        ).replace("'", "''")
+        spark.sql(f"COMMENT ON VIEW {fqn} IS '{safe}'")
+    except Exception as e:
+        logger.warning(f"  Comment failed {fqn}: {e}")
+    logger.info(f"  Tagged+commented {fqn}")
 
 # COMMAND ----------
+
 # DBTITLE 1,Authenticate clients
 pbi_client_secret = dbutils.secrets.get(scope=pbi_secret_scope, key=pbi_secret_key)
 
@@ -271,32 +293,41 @@ dbx_client = DatabricksClient(host=_dbx_host, token=_dbx_token)
 logger.info(f"Databricks client: {_dbx_host}")
 
 # COMMAND ----------
-# DBTITLE 1,Discover datasets + compute diff
+
+# DBTITLE 1,Discover workspaces + datasets + compute diff
 run_id         = str(uuid.uuid4())
 run_started_at = datetime.now(timezone.utc).isoformat()
 
 state = load_cdc_state(spark, state_table)
 logger.info(f"{len(state)} known dataset(s) in state table")
 
-# Auto-discover workspaces if none specified
-ws_ids = [w.strip() for w in pbi_workspace_ids.split(",") if w.strip()] or client.discover_workspace_ids()
+# Build workspace name map {id: name} for state + comments
+explicit_ids = [w.strip() for w in pbi_workspace_ids.split(",") if w.strip()]
+if explicit_ids:
+    ws_name_map = {ws_id: "" for ws_id in explicit_ids}
+else:
+    discovered = client.discover_workspaces()  # [{id, name}]
+    ws_name_map = {w["id"]: w["name"] for w in discovered}
+    logger.info(f"Auto-discovered {len(ws_name_map)} workspace(s)")
 
 all_datasets = []
-for ws_id in ws_ids:
+for ws_id, ws_name in ws_name_map.items():
     datasets = client.list_datasets_with_modified_time(ws_id)
-    logger.info(f"  Workspace {ws_id}: {len(datasets)} dataset(s)")
+    logger.info(f"  [{ws_name or ws_id}] {len(datasets)} dataset(s)")
     all_datasets.extend(datasets)
 
 to_process = [ds for ds in all_datasets if needs_processing(ds, state, force_refresh)]
 to_skip    = [ds for ds in all_datasets if not needs_processing(ds, state, force_refresh)]
 
 print(f"{'='*60}")
-print(f"Run  : {run_id[:8]}  |  {'DRY RUN' if dry_run else 'LIVE'}  |  min_confidence={min_confidence}")
+print(f"Run  : {run_id[:8]}  |  {'DRY RUN' if dry_run else 'LIVE'}  |  "
+      f"min_confidence={min_confidence}  |  max_workers={max_workers}")
 print(f"Total: {len(all_datasets)} datasets  |  Process: {len(to_process)}  |  Skip: {len(to_skip)}")
 print(f"{'='*60}")
 
 # COMMAND ----------
-# DBTITLE 1,Main CDC loop — incremental state write per dataset
+
+# DBTITLE 1,Main CDC loop — parallel, incremental state write
 config = MigrationConfig(
     catalog=target_catalog,
     schema=target_schema,
@@ -307,28 +338,72 @@ config = MigrationConfig(
     generate_dashboard=False,
 )
 
-all_results = []
-for i, ds in enumerate(to_process, 1):
-    print(f"[{i}/{len(to_process)}] {ds['name']}")
+def _process_one(ds):
     result = run_dataset(client, dbx_client, ds, config, run_id)
-    all_results.append(result)
-
-    # ← Write state immediately so partial runs are recoverable
-    _merge_one(spark, state_table, result)
-
-    # Apply UC lineage tags to successfully deployed views
+    _merge_one(spark, state_table, result, ws_name_map)  # incremental — recoverable on partial run
     if result["last_run_status"] not in ("failed", "dry_run", "below_threshold"):
+        ws_nm = ws_name_map.get(ds["workspace_id"], "")
         for fqn in result["metric_view_fqns"]:
-            _tag_metric_view(spark, fqn, ds["id"], ds["workspace_id"], run_id, result["confidence_avg"])
+            _tag_and_comment_view(spark, fqn, ds["name"], ds["id"], ds["workspace_id"], ws_nm, run_id, result["confidence_avg"])
+    return result
 
-    icon = {"success": "✓", "partial": "⚠", "failed": "✗", "dry_run": "▶", "below_threshold": "□"}.get(result["last_run_status"], "?")
-    print(f"  {icon} {result['last_run_status']}  conf={result['confidence_avg']:.2f}  "
-          f"{result['measures_translated']}/{result['measures_total']} measures  "
-          f"{len(result['metric_view_fqns'])} view(s)")
-    if result["error_msg"]:
-        print(f"  ERR: {result['error_msg'][:200]}")
+all_results = []
+if max_workers > 1 and len(to_process) > 1:
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(_process_one, ds): ds for ds in to_process}
+        for i, fut in enumerate(as_completed(futures), 1):
+            ds = futures[fut]
+            result = fut.result()
+            all_results.append(result)
+            icon = {"success": "✓", "partial": "⚠", "failed": "✗", "dry_run": "▶", "below_threshold": "□"}.get(result["last_run_status"], "?")
+            print(f"[{i}/{len(to_process)}] {icon} {ds['name']}  conf={result['confidence_avg']:.2f}  "
+                  f"{result['measures_translated']}/{result['measures_total']} measures")
+else:
+    for i, ds in enumerate(to_process, 1):
+        print(f"[{i}/{len(to_process)}] {ds['name']}")
+        result = _process_one(ds)
+        all_results.append(result)
+        icon = {"success": "✓", "partial": "⚠", "failed": "✗", "dry_run": "▶", "below_threshold": "□"}.get(result["last_run_status"], "?")
+        print(f"  {icon} {result['last_run_status']}  conf={result['confidence_avg']:.2f}  "
+              f"{result['measures_translated']}/{result['measures_total']} measures  "
+              f"{len(result['metric_view_fqns'])} view(s)")
+        if result["error_msg"]:
+            print(f"  ERR: {result['error_msg'][:200]}")
 
 # COMMAND ----------
+
+# DBTITLE 1,Orphan detection — flag deleted PBI datasets
+# Detect datasets removed from PBI since the last run.
+# Marks them as 'orphaned' in cdc_state for manual review — does NOT auto-drop views.
+live_ds_ids = {ds["id"] for ds in all_datasets}
+try:
+    all_state = spark.sql(f"""
+        SELECT dataset_id, workspace_id, dataset_name, metric_view_fqns
+        FROM {state_table}
+        WHERE last_run_status NOT IN ('orphaned', 'failed')
+    """).collect()
+    orphans = [r for r in all_state if r.dataset_id not in live_ds_ids]
+    if orphans:
+        logger.warning(f"Found {len(orphans)} orphaned dataset(s) — no longer in PBI")
+        for row in orphans:
+            ds_id = row.dataset_id.replace("'", "")
+            ws_id = row.workspace_id.replace("'", "")
+            spark.sql(f"""
+                UPDATE {state_table}
+                SET last_run_status = 'orphaned', updated_at = CURRENT_TIMESTAMP()
+                WHERE dataset_id = '{ds_id}' AND workspace_id = '{ws_id}'
+            """)
+            fqns = ", ".join(row.metric_view_fqns or []) or "none"
+            logger.warning(f"  Orphaned: {row.dataset_name} [{ds_id}] | Views: {fqns}")
+        print(f"\n  ORPHAN ALERT: {len(orphans)} dataset(s) no longer found in PBI.")
+        print(f"  Their metric views are still deployed. Review cdc_state and DROP manually.")
+    else:
+        logger.info("No orphaned datasets detected.")
+except Exception as e:
+    logger.warning(f"Orphan detection skipped: {e}")
+
+# COMMAND ----------
+
 # DBTITLE 1,Append run log
 if all_results:
     log_rows = [
@@ -358,6 +433,7 @@ if all_results:
     logger.info(f"Appended {len(log_rows)} row(s) to {run_log_table}")
 
 # COMMAND ----------
+
 # DBTITLE 1,Run summary
 succ = sum(1 for r in all_results if r["last_run_status"] == "success")
 part = sum(1 for r in all_results if r["last_run_status"] == "partial")
