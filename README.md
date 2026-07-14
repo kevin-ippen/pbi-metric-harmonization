@@ -22,6 +22,12 @@ On each run the pipeline:
 | SQL Warehouse | Any running warehouse; `warehouse_id` from the URL |
 | `pbi-metrics-migration-tool` backend | Must be deployed into `src/backend/` (see Setup) |
 
+> **Vendor dependency note**: The translation engine is vendored from
+> [`suryasai87/pbi-metrics-migration-tool`](https://github.com/suryasai87/pbi-metrics-migration-tool).
+> `VENDOR_REF.py` pins the upstream ref; the last-vendored copy works indefinitely
+> without network access. For long-term production use, fork the upstream repo and
+> update `VENDOR_REF.py` to point at your fork.
+
 ### Create the secret scope
 
 ```bash
@@ -101,12 +107,33 @@ The notebook outputs per-dataset confidence scores and a ready-to-paste
 
 ### 6. Enable schedule
 
-Once you're happy with the preflight results, set `dry_run=false` in `conf/dev.yml`
-and un-pause the trigger via the Jobs UI or:
+Once you're happy with the preflight results, override `dry_run` to `false` and
+un-pause the trigger via the Jobs UI or:
 
 ```bash
-databricks jobs update 1234567890 --json '{"trigger": {"periodic": {"interval": 4, "unit": "HOURS"}, "pause_status": "UNPAUSED"}}'
+export BUNDLE_VAR_dry_run=false   # or set in conf/dev.yml for a permanent change
+
+# Find job ID:
+databricks bundle summary --target dev
+
+databricks jobs update <job-id> --json '{"trigger": {"periodic": {"interval": 4, "unit": "HOURS"}, "pause_status": "UNPAUSED"}}'
 ```
+
+---
+
+## Partial failure and recovery
+
+The CDC runner writes state **per-dataset, inside the loop** — each `MERGE INTO cdc_state`
+commits before the next dataset starts. If a run crashes mid-loop:
+
+- Completed datasets are already durably recorded; they will be **skipped** on the next run
+  (no `pbi_modified_time` change since last success).
+- Failed datasets (`last_run_status = 'failed'`) are **always retried** regardless of
+  `pbi_modified_time`.
+- The `run_log` table is append-only, so every attempt (including failed ones) is auditable.
+
+To force a full re-run of a specific dataset without waiting for a PBI change,
+use `src/notebooks/04_repair.py`.
 
 ---
 
@@ -123,6 +150,45 @@ Measures with low confidence are flagged but not deployed. To hand-correct them:
 4. Set `overrides_volume_path` in `databricks.yml` variables
 
 See `overrides.example.yml` for the full schema.
+
+---
+
+## Confidence scores and DAX coverage
+
+The confidence score (0–1) is produced by `evaluator.py` in the translation engine.
+It is computed per-measure as the fraction of the DAX expression that could be
+converted to standard SQL without approximation or fallback. The dataset score is
+the measure-weighted average.
+
+**How to read the threshold**:
+
+| Range | Interpretation |
+|---|---|
+| 0.90–1.00 | High confidence — SQL equivalent is structurally identical to DAX |
+| 0.70–0.89 | Medium — most measures translate cleanly; a few use approximations |
+| 0.50–0.69 | Low — material DAX patterns unsupported; review before production use |
+| < 0.50 | Needs work — likely heavy use of unsupported constructs |
+
+The default threshold of **0.70** was chosen to pass the majority of well-structured
+semantic models while catching ones that rely heavily on unsupported patterns.
+Raise it to **0.80** for production deployments where SQL correctness is safety-critical.
+
+**Known DAX constructs with zero or degraded confidence:**
+
+| Construct | Status |
+|---|---|
+| Time intelligence (`DATESINPERIOD`, `SAMEPERIODLASTYEAR`, `PARALLELPERIOD`, etc.) | ❌ Not supported — no direct SQL equivalent |
+| Calculation groups | ❌ Not supported |
+| Row-Level Security (RLS) expressions | ❌ Ignored — deploy views assume caller has full access |
+| `USERELATIONSHIP` | ⚠️ Partial — translated as explicit JOIN; may produce different cardinality |
+| Bidirectional filter relationships | ⚠️ Partial — treated as single-direction |
+| `CALCULATE` with complex filter arguments (`KEEPFILTERS`, `REMOVEFILTERS`) | ⚠️ Approximated |
+| `VAR`/`RETURN` in nested contexts | ⚠️ Supported in simple cases; confidence drops in deep nesting |
+| Direct query models (non-import) | ⚠️ May produce inaccurate results if source schema differs |
+
+**Practical guidance**: Run `00_preflight.py` first. It outputs a per-measure
+breakdown with confidence scores and flags which constructs triggered the penalty.
+Use the auto-generated `overrides.yml` skeleton to hand-correct the measures that matter.
 
 ---
 
@@ -182,3 +248,28 @@ pbi-metric-harmonization/
 Deployed metric views are tagged with UC governed tags:
 `source_system`, `source_dataset_id`, `source_workspace_id`,
 `pbi_migration_run`, `translation_confidence`, `auto_generated`.
+
+---
+
+## Known limitations and testing
+
+There is currently **no translation test corpus** in this repo. For production use, we
+recommend building a fixture set of DAX measures with known-correct SQL equivalents and
+running them through the translator as a regression gate before updating `VENDOR_REF.py`.
+A minimal fixture looks like:
+
+```yaml
+# tests/fixtures/measures.yml
+- name: simple_sum
+  dax: "Total Revenue = SUM(Sales[Revenue])"
+  expected_sql: "SUM(revenue)"
+  min_confidence: 0.95
+
+- name: time_intelligence_ytd  # known-unsupported
+  dax: "YTD Revenue = TOTALYTD(SUM(Sales[Revenue]), Dates[Date])"
+  expected_sql: null           # signals override required
+  max_confidence: 0.50
+```
+
+Until a test corpus exists, `00_preflight.py` on a real PBI workspace is the primary
+quality gate. The CI workflow validates bundle structure only, not translation correctness.
