@@ -13,6 +13,9 @@
 bundle:
   name: pbi-metric-harmonization
 
+workspace:
+  file_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}/files
+
 variables:
   # ── Power BI Authentication ──────────────────────────────────
   pbi_tenant_id:
@@ -57,6 +60,8 @@ targets:
   dev:
     default: true
     mode: development
+    presets:
+      source_linked_deployment: false
     variables:
       target_schema: pbi_migration_dev
       dry_run: "true"           # safe default for dev — never auto-deploys
