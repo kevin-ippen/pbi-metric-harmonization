@@ -1,0 +1,29 @@
+resources:
+  jobs:
+    pbi_mv_init:
+      name: "PBI Metric Harmonization — Init [${bundle.target}]"
+      description: >
+        One-time setup job. Creates the pbi_migration schema and CDC
+        infrastructure tables (cdc_state, run_log) in Unity Catalog.
+        Idempotent — safe to re-run after schema changes.
+
+      max_concurrent_runs: 1
+
+      environments:
+        - environment_key: Default
+          spec:
+            client: "2"
+
+      tasks:
+        - task_key: init_state_tables
+          description: "Create schema + cdc_state + run_log Delta tables"
+          environment_key: Default
+          notebook_task:
+            notebook_path: ${workspace.file_path}/src/notebooks/01_init
+            base_parameters:
+              target_catalog: "${var.target_catalog}"
+              target_schema:  "${var.target_schema}"
+
+      tags:
+        project: pbi-metric-harmonization
+        bundle_target: ${bundle.target}

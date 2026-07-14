@@ -1,0 +1,12 @@
+# Dev target variable overrides
+# Copy to conf/dev.yml and fill in your values.
+# Do NOT commit secrets — use ${var.pbi_tenant_id} references only.
+
+targets:
+  dev:
+    variables:
+      target_catalog: your_catalog_here
+      warehouse_id: your_warehouse_id_here
+      pbi_tenant_id: your_azure_tenant_guid
+      pbi_client_id: your_app_registration_client_id
+      pbi_workspace_ids: ""   # blank = discover all workspaces

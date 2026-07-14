@@ -1,0 +1,61 @@
+resources:
+  jobs:
+    pbi_mv_cdc:
+      name: "PBI Metric Harmonization — CDC [${bundle.target}]"
+      description: >
+        Scheduled CDC pipeline. Polls Power BI workspaces for changed semantic
+        models, translates DAX measures to SQL, and promotes them as Unity
+        Catalog metric views. Only deploys views that meet the confidence
+        threshold. Full audit trail written to cdc_state + run_log Delta tables.
+
+      max_concurrent_runs: 1
+
+      trigger:
+        periodic:
+          unit: HOURS
+          interval: 4
+        pause_status: PAUSED   # enable manually after validating with 00_preflight
+
+      health:
+        rules:
+          - metric: RUN_DURATION_SECONDS
+            op: GREATER_THAN
+            value: 3600
+
+      email_notifications:
+        on_failure: []           # fill in your team DL before enabling schedule
+        no_alert_for_skipped_runs: true
+
+      environments:
+        - environment_key: Default
+          spec:
+            client: "2"
+            dependencies:
+              - msal>=1.31
+              - pyyaml>=6.0
+              - requests>=2.32
+
+      tasks:
+        - task_key: cdc_runner
+          description: "CDC diff + DAX translation + metric view deployment"
+          environment_key: Default
+          notebook_task:
+            notebook_path: ${workspace.file_path}/src/notebooks/02_cdc_runner
+            base_parameters:
+              pbi_tenant_id:        "${var.pbi_tenant_id}"
+              pbi_client_id:        "${var.pbi_client_id}"
+              pbi_secret_scope:     "${var.pbi_secret_scope}"
+              pbi_secret_key:       "${var.pbi_secret_key}"
+              pbi_workspace_ids:    "${var.pbi_workspace_ids}"
+              target_catalog:       "${var.target_catalog}"
+              target_schema:        "${var.target_schema}"
+              warehouse_id:         "${var.warehouse_id}"
+              min_confidence:       "${var.min_confidence}"
+              dry_run:              "${var.dry_run}"
+              overrides_volume_path: "${var.overrides_volume_path}"
+              force_refresh:        "false"
+
+      tags:
+        project: pbi-metric-harmonization
+        bundle_target: ${bundle.target}
+        managed_by: databricks-dab

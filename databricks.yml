@@ -1,0 +1,78 @@
+# ============================================================
+# pbi-metric-harmonization  —  Declarative Automation Bundle
+#
+# Automates CDC harvesting of Power BI semantic model metrics
+# and promotes them as Unity Catalog metric views.
+#
+# Prerequisites:
+#   - Databricks CLI >= 0.230 with `databricks bundle` support
+#   - Azure AD Service Principal with Power BI API permissions
+#   - Databricks secret scope containing client_secret
+#   - SQL warehouse for metric view deployment
+# ============================================================
+bundle:
+  name: pbi-metric-harmonization
+
+variables:
+  # ── Power BI Authentication ──────────────────────────────────
+  pbi_tenant_id:
+    description: "Azure AD tenant GUID (found in Azure Portal > Entra ID > Overview)"
+  pbi_client_id:
+    description: "Azure AD app registration client_id with Power BI API permissions"
+  pbi_secret_scope:
+    default: pbi-migration
+    description: "Databricks secret scope holding PBI credentials"
+  pbi_secret_key:
+    default: client_secret
+    description: "Secret key within scope for the Azure AD client_secret"
+
+  # ── Power BI Source ──────────────────────────────────────────
+  pbi_workspace_ids:
+    description: "Comma-separated Power BI workspace GUIDs to harvest (leave blank to discover all)"
+    default: ""
+
+  # ── Databricks Target ────────────────────────────────────────
+  target_catalog:
+    description: "Unity Catalog catalog for metric views and CDC state tables"
+  target_schema:
+    description: "Schema for deployed metric views and CDC infrastructure"
+    default: pbi_migration
+  warehouse_id:
+    description: "SQL warehouse ID for metric view deployment"
+
+  # ── Quality Gate ─────────────────────────────────────────────
+  min_confidence:
+    description: "Minimum DAX translation confidence (0–1). Views below threshold are staged but not deployed."
+    default: "0.70"
+  dry_run:
+    description: "If true, translate and evaluate but do not deploy metric views."
+    default: "false"
+
+  # ── Optional Overrides ────────────────────────────────────────
+  overrides_volume_path:
+    description: "UC Volume path to an overrides.yml for manual DAX corrections (optional)"
+    default: ""
+
+targets:
+  dev:
+    default: true
+    mode: development
+    variables:
+      target_schema: pbi_migration_dev
+      dry_run: "true"           # safe default for dev — never auto-deploys
+      min_confidence: "0.60"    # lower gate in dev to surface more preview data
+
+  staging:
+    variables:
+      target_schema: pbi_migration_staging
+      min_confidence: "0.70"
+
+  prod:
+    mode: production
+    variables:
+      target_schema: pbi_migration
+      dry_run: "false"
+      min_confidence: "0.80"    # tighter gate in prod
+
+include:
+  - resources/*.yml

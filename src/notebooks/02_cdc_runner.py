@@ -1,0 +1,391 @@
+# Databricks notebook source
+# DBTITLE 1,PBI Metric Harmonization — CDC Runner
+# MAGIC %md
+# MAGIC # PBI Metric Harmonization — CDC Runner
+# MAGIC
+# MAGIC Scheduled CDC pipeline. On each run:
+# MAGIC 1. Polls all configured Power BI workspaces for datasets modified since last run
+# MAGIC 2. Runs DAX → SQL translation + quality gate (confidence threshold)
+# MAGIC 3. Deploys passing metric views to Unity Catalog via `CREATE OR REPLACE VIEW ... WITH METRICS`
+# MAGIC 4. Tags deployed views with PBI lineage metadata (source dataset, run ID, confidence)
+# MAGIC 5. Writes audit state to `cdc_state` (upsert) and `run_log` (append-only)
+# MAGIC
+# MAGIC **Run via Job** — configure parameters in `databricks.yml` or the job UI.
+# MAGIC Set `dry_run=true` on first use to preview translations without deploying.
+
+# COMMAND ----------
+# DBTITLE 1,Parameters
+def _get(key, default=""):
+    try:
+        v = dbutils.widgets.get(key)
+        return v if v else default
+    except Exception:
+        return default
+
+pbi_tenant_id         = _get("pbi_tenant_id")
+pbi_client_id         = _get("pbi_client_id")
+pbi_secret_scope      = _get("pbi_secret_scope",      "pbi-migration")
+pbi_secret_key        = _get("pbi_secret_key",        "client_secret")
+pbi_workspace_ids     = _get("pbi_workspace_ids",     "")   # blank = discover all
+target_catalog        = _get("target_catalog")
+target_schema         = _get("target_schema",         "pbi_migration")
+warehouse_id          = _get("warehouse_id")
+min_confidence        = float(_get("min_confidence",  "0.70"))
+dry_run               = _get("dry_run",               "false").lower() == "true"
+force_refresh         = _get("force_refresh",         "false").lower() == "true"
+overrides_volume_path = _get("overrides_volume_path", "")
+
+state_table   = f"{target_catalog}.{target_schema}.cdc_state"
+run_log_table = f"{target_catalog}.{target_schema}.run_log"
+
+print(f"Target     : {target_catalog}.{target_schema}")
+print(f"Warehouse  : {warehouse_id}")
+print(f"Dry run    : {dry_run}")
+print(f"Min confidence : {min_confidence}")
+print(f"Force refresh  : {force_refresh}")
+
+# COMMAND ----------
+# DBTITLE 1,Install dependencies + resolve repo path
+import subprocess, sys, os
+
+subprocess.run(
+    [sys.executable, "-m", "pip", "install", "msal>=1.31", "pyyaml>=6.0", "requests>=2.32", "-q"],
+    check=True, capture_output=True,
+)
+
+# Derive the bundle deploy root from this notebook's own workspace path.
+# Works in both Job and interactive contexts; no hard-coded user paths.
+_nb_path = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+# _nb_path = /Users/.../pbi-metric-harmonization/src/notebooks/02_cdc_runner
+_bundle_root = os.path.dirname(os.path.dirname(os.path.dirname(_nb_path)))  # strip /src/notebooks/02_...
+_backend_path = f"/Workspace{_bundle_root}/src/backend"
+
+if not os.path.isdir(_backend_path):
+    raise FileNotFoundError(
+        f"Backend not found at {_backend_path}. "
+        "Run `databricks bundle deploy` before executing this notebook."
+    )
+
+if _bundle_root not in sys.path:
+    sys.path.insert(0, f"/Workspace{_bundle_root}")
+
+print(f"Bundle root : {_bundle_root}")
+print(f"Backend     : {_backend_path}")
+
+# COMMAND ----------
+# DBTITLE 1,Imports
+import logging, uuid
+from datetime import datetime, timezone
+from typing import Optional
+
+from src.backend.pbi_client import PowerBIClient
+from src.backend.pipeline import MigrationPipeline, MigrationConfig
+from src.backend.dbx_client import DatabricksClient
+from src.backend.overrides import Overrides, OverridesManager
+from pyspark.sql import functions as F
+from pyspark.sql.types import (
+    StructType, StructField, StringType, ArrayType, DoubleType, IntegerType
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s", datefmt="%H:%M:%S")
+logger = logging.getLogger("pbi_cdc")
+print("Imports OK.")
+
+# COMMAND ----------
+# DBTITLE 1,CDCPowerBIClient — adds modifiedTime + workspace discovery
+class CDCPowerBIClient(PowerBIClient):
+    """Extends PowerBIClient to expose modifiedTime for CDC diffing and
+    optionally auto-discover workspaces when no explicit list is provided."""
+
+    def list_datasets_with_modified_time(self, workspace_id: str) -> list[dict]:
+        """Return raw dataset dicts including modifiedTime (dropped by the base class)."""
+        data = self._get(f"/groups/{workspace_id}/datasets")
+        return [
+            {
+                "id":             ds["id"],
+                "name":           ds.get("name", ""),
+                "workspace_id":   workspace_id,
+                "modified_time":  ds.get("modifiedTime"),
+                "configured_by": ds.get("configuredBy", ""),
+                "is_refreshable": ds.get("isRefreshable", False),
+            }
+            for ds in data.get("value", [])
+        ]
+
+    def discover_workspace_ids(self) -> list[str]:
+        """Return all workspace GUIDs the service principal can access."""
+        workspaces = self.list_workspaces()
+        ids = [ws.id for ws in workspaces]
+        logger.info(f"Discovered {len(ids)} workspace(s)")
+        return ids
+
+# COMMAND ----------
+# DBTITLE 1,CDC diff helpers
+def _to_utc(ts) -> Optional[datetime]:
+    if ts is None:
+        return None
+    if isinstance(ts, str):
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if hasattr(ts, "tzinfo"):
+        return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+    return None
+
+def load_cdc_state(spark, state_table: str) -> dict:
+    try:
+        rows = spark.sql(f"SELECT dataset_id, workspace_id, pbi_modified_time, last_processed_time FROM {state_table}").collect()
+        return {(r.workspace_id, r.dataset_id): {"pbi_modified_time": r.pbi_modified_time, "last_processed_time": r.last_processed_time} for r in rows}
+    except Exception as e:
+        logger.warning(f"Could not load CDC state (first run?): {e}")
+        return {}
+
+def needs_processing(ds: dict, state: dict, force: bool) -> bool:
+    if force:
+        return True
+    key = (ds["workspace_id"], ds["id"])
+    if key not in state:
+        return True
+    prev      = state[key]
+    pbi_ts    = _to_utc(ds["modified_time"])
+    last_proc = _to_utc(prev.get("last_processed_time"))
+    if pbi_ts is None or last_proc is None:
+        return True
+    return pbi_ts > last_proc
+
+# COMMAND ----------
+# DBTITLE 1,Load overrides (optional)
+_overrides = Overrides()  # empty default
+if overrides_volume_path:
+    try:
+        import yaml
+        with open(overrides_volume_path, "r") as f:
+            raw = yaml.safe_load(f)
+        _overrides_mgr = OverridesManager()
+        _overrides = _overrides_mgr.load_from_dict(raw)
+        logger.info(f"Loaded overrides from {overrides_volume_path}")
+    except Exception as e:
+        logger.warning(f"Could not load overrides from {overrides_volume_path}: {e}")
+
+# COMMAND ----------
+# DBTITLE 1,Run pipeline for one dataset
+def run_dataset(client, dbx_client, ds: dict, config: MigrationConfig, run_id: str) -> dict:
+    """Translate + optionally deploy one PBI dataset. Returns a state-update dict."""
+    ds_id, ws_id, name = ds["id"], ds["workspace_id"], ds["name"]
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        model_dict = client.extract_semantic_model(ws_id, ds_id).to_dict()
+        result     = MigrationPipeline().run(model_dict, config, dbx_client=dbx_client)
+        summary    = result.pipeline_summary or {}
+        conf_avg   = float(summary.get("avg_confidence", 0.0))
+        m_total    = int(summary.get("measures_total",      0))
+        m_trans    = int(summary.get("measures_translated", 0))
+
+        # Quality gate: views below threshold are staged but not deployed
+        deployed_fqns = []
+        if not dry_run and conf_avg >= min_confidence:
+            deployed_fqns = [f"{config.catalog}.{config.schema}.{n}" for n in result.generated_sql]
+            status = result.status
+        elif dry_run:
+            status = "dry_run"
+        else:
+            status = "below_threshold"
+            logger.info(f"  SKIP DEPLOY: confidence {conf_avg:.2f} < threshold {min_confidence}")
+
+        return dict(run_id=run_id, dataset_id=ds_id, workspace_id=ws_id, dataset_name=name,
+                    pbi_modified_time=ds.get("modified_time"), last_processed_time=now,
+                    last_run_status=status, metric_view_fqns=deployed_fqns,
+                    confidence_avg=conf_avg, measures_total=m_total, measures_translated=m_trans,
+                    error_msg=";".join(result.errors) if result.errors else None,
+                    translation_report=result.pipeline_summary, updated_at=now)
+    except Exception as exc:
+        logger.error(f"  FAILED: {exc}")
+        return dict(run_id=run_id, dataset_id=ds_id, workspace_id=ws_id, dataset_name=name,
+                    pbi_modified_time=ds.get("modified_time"), last_processed_time=now,
+                    last_run_status="failed", metric_view_fqns=[], confidence_avg=0.0,
+                    measures_total=0, measures_translated=0, error_msg=str(exc),
+                    translation_report=None, updated_at=now)
+
+# COMMAND ----------
+# DBTITLE 1,State MERGE (incremental — called after each dataset)
+import json
+_STATE_SCHEMA = StructType([
+    StructField("dataset_id",          StringType()),  StructField("workspace_id",        StringType()),
+    StructField("dataset_name",        StringType()),  StructField("workspace_name",      StringType()),
+    StructField("pbi_modified_time",   StringType()),  StructField("last_processed_time", StringType()),
+    StructField("last_run_status",     StringType()),  StructField("metric_view_fqns",    ArrayType(StringType())),
+    StructField("confidence_avg",      DoubleType()),  StructField("measures_total",      IntegerType()),
+    StructField("measures_translated", IntegerType()), StructField("error_msg",           StringType()),
+    StructField("updated_at",          StringType()),
+])
+
+def _merge_one(spark, state_table: str, u: dict):
+    """MERGE a single dataset result into cdc_state immediately after processing."""
+    row = [(u["dataset_id"], u["workspace_id"], u.get("dataset_name"), "",
+            u.get("pbi_modified_time"), u["last_processed_time"], u["last_run_status"],
+            u.get("metric_view_fqns", []), float(u.get("confidence_avg", 0.0)),
+            int(u.get("measures_total", 0)), int(u.get("measures_translated", 0)),
+            u.get("error_msg"), u["updated_at"])]
+    df = (spark.createDataFrame(row, schema=_STATE_SCHEMA)
+               .withColumn("pbi_modified_time",   F.to_timestamp("pbi_modified_time"))
+               .withColumn("last_processed_time", F.to_timestamp("last_processed_time"))
+               .withColumn("updated_at",          F.to_timestamp("updated_at")))
+    df.createOrReplaceTempView("_cdc_one")
+    spark.sql(f"""
+        MERGE INTO {state_table} AS t USING _cdc_one AS s
+        ON t.dataset_id = s.dataset_id AND t.workspace_id = s.workspace_id
+        WHEN MATCHED THEN UPDATE SET *
+        WHEN NOT MATCHED THEN INSERT *
+    """)
+
+# COMMAND ----------
+# DBTITLE 1,UC lineage tagging
+def _tag_metric_view(spark, fqn: str, dataset_id: str, workspace_id: str,
+                     run_id: str, confidence: float):
+    """Apply UC governed tags to a deployed metric view for DG lineage tracking."""
+    try:
+        spark.sql(f"""
+            ALTER VIEW {fqn} SET TAGS (
+                'source_system'       = 'power_bi',
+                'source_dataset_id'   = '{dataset_id}',
+                'source_workspace_id' = '{workspace_id}',
+                'pbi_migration_run'   = '{run_id}',
+                'translation_confidence' = '{confidence:.2f}',
+                'auto_generated'      = 'true'
+            )
+        """)
+        logger.info(f"  Tagged {fqn}")
+    except Exception as e:
+        logger.warning(f"  Could not tag {fqn}: {e}")
+
+# COMMAND ----------
+# DBTITLE 1,Authenticate clients
+pbi_client_secret = dbutils.secrets.get(scope=pbi_secret_scope, key=pbi_secret_key)
+
+client = CDCPowerBIClient(tenant_id=pbi_tenant_id, client_id=pbi_client_id, client_secret=pbi_client_secret)
+client.authenticate_service_principal()
+logger.info("PBI authenticated")
+
+# Workspace token (valid for duration of job run)
+_dbx_host  = spark.conf.get("spark.databricks.workspaceUrl", "").replace("https://", "")
+_dbx_token = dbutils.notebook.entry_point.getDbutils().notebook().getContext().apiToken().get()
+dbx_client = DatabricksClient(host=_dbx_host, token=_dbx_token)
+logger.info(f"Databricks client: {_dbx_host}")
+
+# COMMAND ----------
+# DBTITLE 1,Discover datasets + compute diff
+run_id         = str(uuid.uuid4())
+run_started_at = datetime.now(timezone.utc).isoformat()
+
+state = load_cdc_state(spark, state_table)
+logger.info(f"{len(state)} known dataset(s) in state table")
+
+# Auto-discover workspaces if none specified
+ws_ids = [w.strip() for w in pbi_workspace_ids.split(",") if w.strip()] or client.discover_workspace_ids()
+
+all_datasets = []
+for ws_id in ws_ids:
+    datasets = client.list_datasets_with_modified_time(ws_id)
+    logger.info(f"  Workspace {ws_id}: {len(datasets)} dataset(s)")
+    all_datasets.extend(datasets)
+
+to_process = [ds for ds in all_datasets if needs_processing(ds, state, force_refresh)]
+to_skip    = [ds for ds in all_datasets if not needs_processing(ds, state, force_refresh)]
+
+print(f"{'='*60}")
+print(f"Run  : {run_id[:8]}  |  {'DRY RUN' if dry_run else 'LIVE'}  |  min_confidence={min_confidence}")
+print(f"Total: {len(all_datasets)} datasets  |  Process: {len(to_process)}  |  Skip: {len(to_skip)}")
+print(f"{'='*60}")
+
+# COMMAND ----------
+# DBTITLE 1,Main CDC loop — incremental state write per dataset
+config = MigrationConfig(
+    catalog=target_catalog,
+    schema=target_schema,
+    warehouse_id=warehouse_id,
+    deploy=(not dry_run),
+    dry_run=dry_run,
+    overrides=_overrides,
+    generate_dashboard=False,
+)
+
+all_results = []
+for i, ds in enumerate(to_process, 1):
+    print(f"[{i}/{len(to_process)}] {ds['name']}")
+    result = run_dataset(client, dbx_client, ds, config, run_id)
+    all_results.append(result)
+
+    # ← Write state immediately so partial runs are recoverable
+    _merge_one(spark, state_table, result)
+
+    # Apply UC lineage tags to successfully deployed views
+    if result["last_run_status"] not in ("failed", "dry_run", "below_threshold"):
+        for fqn in result["metric_view_fqns"]:
+            _tag_metric_view(spark, fqn, ds["id"], ds["workspace_id"], run_id, result["confidence_avg"])
+
+    icon = {"success": "✓", "partial": "⚠", "failed": "✗", "dry_run": "▶", "below_threshold": "□"}.get(result["last_run_status"], "?")
+    print(f"  {icon} {result['last_run_status']}  conf={result['confidence_avg']:.2f}  "
+          f"{result['measures_translated']}/{result['measures_total']} measures  "
+          f"{len(result['metric_view_fqns'])} view(s)")
+    if result["error_msg"]:
+        print(f"  ERR: {result['error_msg'][:200]}")
+
+# COMMAND ----------
+# DBTITLE 1,Append run log
+if all_results:
+    log_rows = [
+        (r["run_id"], run_started_at, r["dataset_id"], r["workspace_id"], r.get("dataset_name"),
+         r["last_run_status"], r.get("pbi_modified_time"), r.get("metric_view_fqns", []),
+         float(r.get("confidence_avg", 0.0)), int(r.get("measures_total", 0)),
+         int(r.get("measures_translated", 0)), r.get("error_msg"))
+        for r in all_results
+    ] + [
+        (run_id, run_started_at, s["id"], s["workspace_id"], s.get("name"),
+         "skipped", s.get("modified_time"), [], 0.0, 0, 0, None)
+        for s in to_skip
+    ]
+    log_schema = StructType([
+        StructField("run_id", StringType()), StructField("run_started_at", StringType()),
+        StructField("dataset_id", StringType()), StructField("workspace_id", StringType()),
+        StructField("dataset_name", StringType()), StructField("action", StringType()),
+        StructField("pbi_modified_time", StringType()), StructField("metric_view_fqns", ArrayType(StringType())),
+        StructField("confidence_avg", DoubleType()), StructField("measures_total", IntegerType()),
+        StructField("measures_translated", IntegerType()), StructField("error_msg", StringType()),
+    ])
+    df_log = (spark.createDataFrame(log_rows, schema=log_schema)
+                   .withColumn("run_started_at",   F.to_timestamp("run_started_at"))
+                   .withColumn("pbi_modified_time", F.to_timestamp("pbi_modified_time")))
+    df_log.createOrReplaceTempView("_run_log_batch")
+    spark.sql(f"INSERT INTO {run_log_table} SELECT * FROM _run_log_batch")
+    logger.info(f"Appended {len(log_rows)} row(s) to {run_log_table}")
+
+# COMMAND ----------
+# DBTITLE 1,Run summary
+succ = sum(1 for r in all_results if r["last_run_status"] == "success")
+part = sum(1 for r in all_results if r["last_run_status"] == "partial")
+fail = sum(1 for r in all_results if r["last_run_status"] == "failed")
+gate = sum(1 for r in all_results if r["last_run_status"] == "below_threshold")
+dry  = sum(1 for r in all_results if r["last_run_status"] == "dry_run")
+views = [fqn for r in all_results for fqn in r["metric_view_fqns"]]
+
+print(f"\n{'='*60}")
+print(f"RUN {'(DRY RUN) ' if dry_run else ''}COMPLETE  —  {run_id[:8]}...")
+print(f"  ✓ Success         : {succ}")
+print(f"  ⚠ Partial         : {part}")
+print(f"  ✗ Failed          : {fail}")
+print(f"  □ Below threshold : {gate}  (need overrides or lower min_confidence)")
+print(f"  ▶ Dry run preview : {dry}")
+print(f"  ◦ Skipped         : {len(to_skip)}  (unchanged)")
+if views:
+    print(f"\n  Metric views live ({len(views)}):")
+    for v in views[:10]: print(f"    • {v}")
+    if len(views) > 10: print(f"    ... and {len(views)-10} more")
+print(f"{'='*60}")
+
+if all_results:
+    display(spark.sql(f"""
+        SELECT dataset_name, last_run_status, confidence_avg,
+               measures_translated, measures_total, size(metric_view_fqns) AS views_deployed,
+               updated_at
+        FROM {state_table}
+        WHERE last_processed_time >= TIMESTAMP '{run_started_at}'
+        ORDER BY confidence_avg DESC
+    """))

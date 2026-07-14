@@ -1,0 +1,15 @@
+# Prod target variable overrides
+# Fill in values for your production workspace.
+# Secrets are always resolved from the Databricks secret scope at runtime.
+
+targets:
+  prod:
+    workspace:
+      host: https://your-prod-workspace.azuredatabricks.net
+    variables:
+      target_catalog: your_prod_catalog
+      warehouse_id: your_prod_warehouse_id
+      pbi_tenant_id: your_azure_tenant_guid
+      pbi_client_id: your_prod_app_registration_client_id
+      pbi_workspace_ids: "guid1,guid2"   # explicit list recommended for prod
+      min_confidence: "0.80"

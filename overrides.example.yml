@@ -1,0 +1,42 @@
+# overrides.yml  —  Manual DAX correction file
+#
+# Use this to hand-author SQL for measures the DAX engine cannot translate
+# automatically (CALCULATE with complex FILTER chains, time-intelligence
+# functions, bidirectional relationships, etc.).
+#
+# Provide this file in a UC Volume and set overrides_volume_path in the
+# bundle variables. The CDC runner merges it before deployment.
+#
+# Copy to overrides.yml and fill in your overrides. Leave this file as-is.
+# ───────────────────────────────────────────────────────────────────────
+
+# Global exclusions: skip these tables/measures entirely across all datasets
+exclude_tables: []
+  # - DateDimension      # exclude utility tables
+  # - _Measures          # exclude measure-only tables
+
+exclude_measures: []
+  # - "__placeholder"    # stub measures that shouldn't be promoted
+
+# Per-measure SQL overrides: hand-correct specific measures
+# These replace the auto-translated SQL when confidence is below threshold
+# or when the DAX is too complex to translate automatically.
+measure_overrides:
+  # Example: replace a CALCULATE-based measure with hand-authored SQL
+  # - dataset_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+  #   table: "Sales"
+  #   measure: "YTD Revenue"
+  #   sql: "SUM(CASE WHEN YEAR(order_date) = YEAR(current_date()) THEN revenue ELSE 0 END)"
+  #   confidence_override: 1.0   # treat as fully trusted
+  #   comment: "Replaces DATESYTD time intelligence function"
+
+  # Example: exclude a single measure from a specific dataset
+  # - dataset_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+  #   table: "Sales"
+  #   measure: "Debug Measure"
+  #   exclude: true
+
+# Rename a source table to a different name in the metric view
+table_renames: {}
+  # Sales Table: sales
+  # Product Master: product

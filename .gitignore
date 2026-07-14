@@ -1,0 +1,27 @@
+# Databricks bundle state
+.databricks/
+
+# Local variable overrides (contain workspace hosts + non-secret config)
+# Commit conf/dev.yml and conf/prod.yml as TEMPLATES only (no real values)
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.env
+
+# Secrets — NEVER commit
+*.secret
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
